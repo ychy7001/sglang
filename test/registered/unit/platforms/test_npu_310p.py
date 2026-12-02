@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import types
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -31,6 +32,19 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+@contextmanager
+def patch_torch_npu(module):
+    previous = sys.modules.get("torch_npu")
+    sys.modules["torch_npu"] = module
+    try:
+        yield
+    finally:
+        if previous is None:
+            del sys.modules["torch_npu"]
+        else:
+            sys.modules["torch_npu"] = previous
 
 
 class TestNPU310PServerArgs(CustomTestCase):
@@ -128,7 +142,7 @@ class TestNPU310PServerArgs(CustomTestCase):
             patch.object(
                 self.platform, "get_kv_pool_cls", wraps=self.platform.get_kv_pool_cls
             ) as get_pool_class,
-            patch.dict(sys.modules, {"torch_npu": fake_torch_npu}),
+            patch_torch_npu(fake_torch_npu),
         ):
             pool = configurator._build_token_to_kv_pool(
                 sizes=types.SimpleNamespace(max_total_num_tokens=128),
@@ -230,7 +244,7 @@ class TestNPU310PKVSetup(CustomTestCase):
         fake_torch_npu = types.ModuleType("torch_npu")
         fake_torch_npu.empty_with_format = empty_with_format
         fake_torch_npu._npu_reshape_and_cache = reshape_and_cache
-        with patch.dict(sys.modules, {"torch_npu": fake_torch_npu}):
+        with patch_torch_npu(fake_torch_npu):
             pool = NPU310PTokenToKVPool(
                 size=256,
                 page_size=128,
@@ -275,7 +289,7 @@ class TestNPU310PKVSetup(CustomTestCase):
         fake_torch_npu = types.ModuleType("torch_npu")
         fake_torch_npu.empty_with_format = empty_with_format
         fake_torch_npu._npu_reshape_and_cache = lambda **kwargs: None
-        with patch.dict(sys.modules, {"torch_npu": fake_torch_npu}):
+        with patch_torch_npu(fake_torch_npu):
             pool = NPU310PTokenToKVPool(
                 size=256,
                 page_size=128,
@@ -348,7 +362,7 @@ class TestNPU310PAttention(CustomTestCase):
         fake_torch_npu._npu_paged_attention = paged_attention
         fake_torch_npu._npu_paged_attention_splitfuse = paged_attention_splitfuse
         fake_torch_npu.npu_format_cast = format_cast
-        self.enterContext(patch.dict(sys.modules, {"torch_npu": fake_torch_npu}))
+        self.enterContext(patch_torch_npu(fake_torch_npu))
 
         self.req_to_token = torch.zeros((4, 130), dtype=torch.int32)
         self.req_to_token[1] = torch.arange(128, 258, dtype=torch.int32)
