@@ -31,13 +31,32 @@ logger = logging.getLogger(__name__)
 
 
 def handle_hardware_runtime_validation(server_args: Any):
-    # `server_args` is accepted, not read: every resolution-hook step takes
-    # it, uniformly, so `run_hook` never has to special-case an arity. The
-    # check below is intentionally independent of `server_args.device`:
-    # setting SGLANG_USE_MLX opts into the MLX backend and must fail
+    # Setting SGLANG_USE_MLX opts into MLX independently of --device and must fail
     # immediately if the environment cannot honor that request. With the
     # flag unset, use_mlx() remains lazy and does not import MLX.
     use_mlx()
+    _reject_npu_310p_attention(resolving_view(server_args))
+
+
+def _reject_npu_310p_attention(cfg: Any) -> None:
+    if "npu_310p" not in (
+        cfg.attention_backend,
+        cfg.prefill_attention_backend,
+        cfg.decode_attention_backend,
+        cfg.speculative_draft_attention_backend,
+    ):
+        return
+
+    from sglang.srt.platforms import current_platform
+    from sglang.srt.platforms.npu import NPU310PSRTPlatform
+
+    reason = "P2a only provides KV storage; 310P attention is deferred to P2b."
+    device = cfg.device
+    if (device is not None and device.split(":", 1)[0] != "npu") or not isinstance(
+        current_platform, NPU310PSRTPlatform
+    ):
+        raise ValueError(f"npu_310p requires an Ascend 310P device. {reason}")
+    raise ValueError(f"npu_310p cannot start serving on Ascend 310P. {reason}")
 
 
 def handle_npu_backends(server_args: Any):
@@ -145,13 +164,10 @@ def handle_nccl_pre_warm(server_args: Any):
 
 
 def handle_platform_defaults(server_args: Any):
-    """An out-of-tree platform's defaults, declared like every rule beside it.
+    """Declare defaults from the platform plugin interface.
 
-    `Platform.apply_server_args_defaults` is a plugin interface: the platform is
-    handed a configuration and assigns the fields it wants defaulted. In-tree
-    platforms do not implement it -- the base is a no-op and nothing overrides
-    it -- so this captures nothing here and exists for the platforms that live
-    outside this tree.
+    The platform assigns fields on a configuration stand-in so its choices
+    become resolution declarations without mutating the input record.
 
     Ordering: it must precede `handle_gpu_memory_settings`, whose symm-mem
     prealloc default keys off `enable_symm_mem`.
@@ -165,6 +181,9 @@ def handle_platform_defaults(server_args: Any):
         f"platform:{current_platform.device_name}",
         current_platform.apply_server_args_defaults,
     )
+    # The earlier runtime check sees explicit selections; this also sees the
+    # 310P platform's default after it has replaced the generic NPU defaults.
+    _reject_npu_310p_attention(resolving_view(server_args))
 
 
 def handle_symm_mem_device_support(server_args: Any):
