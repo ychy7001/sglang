@@ -1,6 +1,5 @@
 """Pure geometry helpers for the Ascend 310P NZ KV pool."""
 
-
 SUPPORTED_PAGE_SIZES = (64, 128)
 
 
@@ -21,7 +20,3 @@ def pool_geometry(
         )
 
     return size // page_size + 1, folded_width // 16
-
-
-def slot_to_page_offset(slot: int, page_size: int) -> tuple[int, int]:
-    return divmod(slot, page_size)

@@ -15,12 +15,10 @@ from sglang.srt.arg_groups import platform_hook
 from sglang.srt.arg_groups.choices import ATTENTION_BACKEND_CHOICES
 from sglang.srt.arg_groups.model_override_base import model_config_of
 from sglang.srt.arg_groups.overrides import resolution_result
-from sglang.srt.hardware_backend.npu.kv_pool_310p_utils import (
-    pool_geometry,
-    slot_to_page_offset,
-)
+from sglang.srt.hardware_backend.npu.kv_pool_310p_utils import pool_geometry
 from sglang.srt.hardware_backend.npu.memory_pool_310p import NPU310PTokenToKVPool
 from sglang.srt.layers.attention.attention_registry import ATTENTION_BACKENDS
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.platforms import _resolve_platform
 from sglang.srt.platforms.npu import NPU310PSRTPlatform, NPUSRTPlatform
@@ -167,6 +165,14 @@ class TestNPU310PServerArgs(CustomTestCase):
                 ):
                     self.resolve(**{field: "npu_310p"})
 
+    def test_rejects_memory_saver(self):
+        with self.assertRaisesRegex(ValueError, "--enable-memory-saver"):
+            self.resolve(enable_memory_saver=True)
+
+    def test_rejects_explicit_cuda_graph_config(self):
+        with self.assertRaisesRegex(ValueError, "does not support CUDA graph capture"):
+            self.resolve(cuda_graph_config={"decode": {"backend": "full"}})
+
     def test_rejects_hicache_pd_speculation_and_parallel_configs(self):
         rejected = (
             ("enable_hierarchical_cache", True),
@@ -232,10 +238,8 @@ class TestNPU310PKVSetup(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "divisible by 16"):
             pool_geometry(1024, 128, 1, 15)
 
-    def test_pool_page_count_and_slot_page_offset(self):
+    def test_pool_page_count(self):
         self.assertEqual(pool_geometry(1025, 128, 8, 128), (9, 64))
-        self.assertEqual(slot_to_page_offset(3 * 128 + 7, 128), (3, 7))
-        self.assertEqual(slot_to_page_offset(128, 128), (1, 0))
 
     def test_allocates_one_nz_buffer_per_layer_and_routes_write_to_kernel(self):
         allocations = []
@@ -276,13 +280,17 @@ class TestNPU310PKVSetup(CustomTestCase):
             key = torch.arange(2 * 2 * 64, dtype=torch.float16).reshape(2, 2, 64)
             value = key + 1
             slots = torch.tensor([128, 129], dtype=torch.int64)
-            pool.set_kv_buffer(types.SimpleNamespace(layer_id=1), slots, key, value)
+            with patch.object(torch.Tensor, "item", side_effect=AssertionError):
+                pool.set_kv_buffer(
+                    types.SimpleNamespace(layer_id=1), KVWriteLoc(slots), key, value
+                )
 
         self.assertEqual(len(writes), 1)
-        self.assertEqual(writes[0]["slot_indices"].dtype, torch.int32)
+        torch.testing.assert_close(writes[0]["slot_indices"], slots.to(torch.int32))
         self.assertTrue(writes[0]["key"].is_contiguous())
         self.assertTrue(writes[0]["value"].is_contiguous())
         self.assertIs(writes[0]["key_cache"], pool.k_buffer[1])
+        self.assertIs(writes[0]["value_cache"], pool.v_buffer[1])
 
     def test_rejects_transfer_and_move_interfaces(self):
         def empty_with_format(*, size, dtype, device, acl_format):
@@ -315,35 +323,20 @@ class TestNPU310PKVSetup(CustomTestCase):
                 with self.assertRaises(NotImplementedError):
                     method(*args)
 
-    def test_rejects_slot_values_above_int32(self):
-        def empty_with_format(*, size, dtype, device, acl_format):
-            return torch.empty(size, dtype=dtype, device="cpu")
-
-        fake_torch_npu = types.ModuleType("torch_npu")
-        fake_torch_npu.empty_with_format = empty_with_format
-        fake_torch_npu._npu_reshape_and_cache = lambda **kwargs: None
-        with patch.dict(sys.modules, {"torch_npu": fake_torch_npu}):
-            pool = NPU310PTokenToKVPool(
-                size=256,
-                page_size=128,
-                dtype=torch.float16,
-                head_num=2,
-                head_dim=64,
-                layer_num=1,
-                device="cpu",
-                enable_memory_saver=False,
-            )
-
-        pool.num_blocks = 2**31
-        cache_k = torch.zeros((1, 2, 64), dtype=torch.float16)
-        cache_v = torch.zeros_like(cache_k)
-        with self.assertRaisesRegex(ValueError, "int32 upper bound"):
-            pool.set_kv_buffer(
-                types.SimpleNamespace(layer_id=0),
-                torch.tensor([2**31], dtype=torch.int64),
-                cache_k,
-                cache_v,
-            )
+    def test_rejects_invalid_capacity_before_allocating(self):
+        for size, message in ((-1, "nonnegative capacity"), (2**31, "int32 slot")):
+            with self.subTest(size=size):
+                with self.assertRaisesRegex(ValueError, message):
+                    NPU310PTokenToKVPool(
+                        size=size,
+                        page_size=128,
+                        dtype=torch.float16,
+                        head_num=2,
+                        head_dim=64,
+                        layer_num=1,
+                        device="cpu",
+                        enable_memory_saver=False,
+                    )
 
 
 if __name__ == "__main__":
