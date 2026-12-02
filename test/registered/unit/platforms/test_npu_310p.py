@@ -1,72 +1,195 @@
 """CPU-only checks for the Ascend 310P KV pool setup."""
 
+import json
 import sys
+import tempfile
 import types
+from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt import platforms
+from sglang.srt.arg_groups import platform_hook
 from sglang.srt.arg_groups.choices import ATTENTION_BACKEND_CHOICES
+from sglang.srt.arg_groups.model_override_base import model_config_of
+from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.hardware_backend.npu.kv_pool_310p_utils import (
     pool_geometry,
     slot_to_page_offset,
 )
 from sglang.srt.hardware_backend.npu.memory_pool_310p import NPU310PTokenToKVPool
 from sglang.srt.layers.attention.attention_registry import ATTENTION_BACKENDS
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.platforms import _resolve_platform
 from sglang.srt.platforms.npu import NPU310PSRTPlatform, NPUSRTPlatform
+from sglang.srt.runtime_context import create_context, use_context
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def make_platform_args(**overrides):
-    values = {
-        "attention_backend": None,
-        "prefill_attention_backend": None,
-        "decode_attention_backend": None,
-        "page_size": 128,
-        "disaggregation_mode": "null",
-        "enable_hierarchical_cache": False,
-        "enable_lmcache": False,
-        "enable_flexkv": False,
-        "disaggregation_decode_enable_offload_kvcache": False,
-        "disaggregation_decode_enable_radix_cache": False,
-        "disaggregation_decode_retraction_backup": None,
-        "enable_pd_role_switch": False,
-        "speculative_algorithm": None,
-        "speculative_draft_model_path": None,
-        "enable_unified_memory": False,
-        "enable_page_major_kv_layout": False,
-        "enable_kv_cache_sharding": False,
-        "enable_dsa_cache_layer_split": False,
-        "enable_hisparse": False,
-        "prefill_only_disable_kv_cache": False,
-        "tp_size": 1,
-        "pp_size": 1,
-        "dp_size": 1,
-        "attn_dp_size": 1,
-        "attn_cp_size": 1,
-        "dcp_size": 1,
-        "enable_prefill_cp": False,
-        "cuda_graph_backend_decode": None,
-        "cuda_graph_backend_prefill": None,
-        "cuda_graph_config": None,
-        "disable_cuda_graph": False,
-    }
-    values.update(overrides)
-    return types.SimpleNamespace(**values)
+class TestNPU310PServerArgs(CustomTestCase):
+    def setUp(self):
+        self.platform = NPU310PSRTPlatform()
+        self.model_path = self.enterContext(tempfile.TemporaryDirectory())
+        (Path(self.model_path) / "config.json").write_text(
+            json.dumps(
+                {
+                    "architectures": ["Qwen3ForCausalLM"],
+                    "model_type": "qwen3",
+                    "hidden_size": 128,
+                    "intermediate_size": 256,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 2,
+                    "num_hidden_layers": 2,
+                    "head_dim": 64,
+                    "vocab_size": 128,
+                    "max_position_embeddings": 2048,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def resolve(self, **overrides):
+        args = ServerArgs(
+            model_path=self.model_path, device="npu", dtype="float16", **overrides
+        )
+        with (
+            patch.object(platforms, "_current_platform", self.platform),
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.get_npu_memory_capacity",
+                return_value=24000,
+            ),
+            patch(
+                "sglang.srt.utils.device.get_npu_memory_capacity", return_value=24000
+            ),
+        ):
+            args.resolve_once()
+        return args
+
+    @contextmanager
+    def allow_storage_test(self):
+        # Only bypass the serving gate; keep the defaults and validation pipeline.
+        with patch.object(platform_hook, "_reject_npu_310p_attention"):
+            yield
+
+    def test_platform_defaults_resolve_all_attention_phases(self):
+        with self.allow_storage_test():
+            args = self.resolve()
+        for field in (
+            "attention_backend",
+            "prefill_attention_backend",
+            "decode_attention_backend",
+        ):
+            self.assertEqual(resolution_result(args, field), "npu_310p")
+        self.assertEqual(resolution_result(args, "page_size"), 128)
+        self.assertTrue(resolution_result(args, "disable_cuda_graph"))
+        graph = resolution_result(args, "cuda_graph_config")
+        self.assertEqual(graph.decode.backend, Backend.DISABLED)
+        self.assertEqual(graph.prefill.backend, Backend.DISABLED)
+
+    def test_page_sizes_through_server_args(self):
+        with self.allow_storage_test():
+            for page_size in (64, 128):
+                with self.subTest(page_size=page_size):
+                    args = self.resolve(page_size=page_size)
+                    self.assertEqual(resolution_result(args, "page_size"), page_size)
+        for page_size in (1, 32, 256):
+            with self.subTest(page_size=page_size):
+                with self.assertRaisesRegex(ValueError, "page_size 64 or 128"):
+                    self.resolve(page_size=page_size)
+
+    def test_core_constructs_mha_pool_from_platform_hook(self):
+        from sglang.srt.mem_cache import kv_cache_configurator as kcc
+
+        with self.allow_storage_test():
+            args = self.resolve(page_size=64)
+        context = create_context(args, role="test")
+        configurator = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
+        configurator.model_config = model_config_of(args)
+        configurator.use_mla_backend = False
+        configurator.is_draft_worker = False
+        configurator.is_hybrid_swa = False
+        configurator.mambaish_config = None
+        configurator.kv_cache_dtype = torch.float16
+        configurator.kv_cache_dtype_str = "auto"
+        configurator.kv_shard_rank = None
+        configurator.device = "cpu"
+        configurator.post_capture_kv_active = False
+        configurator.layer_info = types.SimpleNamespace(
+            num_effective_layers=2, start_layer=0, end_layer=2
+        )
+        fake_torch_npu = types.ModuleType("torch_npu")
+        fake_torch_npu.empty_with_format = lambda *, size, dtype, device, acl_format: (
+            torch.empty(size, dtype=dtype, device=device)
+        )
+        with (
+            use_context(context),
+            patch.object(kcc, "current_platform", self.platform),
+            patch.object(
+                self.platform, "get_kv_pool_cls", wraps=self.platform.get_kv_pool_cls
+            ) as get_pool_class,
+            patch.dict(sys.modules, {"torch_npu": fake_torch_npu}),
+        ):
+            pool = configurator._build_token_to_kv_pool(
+                sizes=types.SimpleNamespace(max_total_num_tokens=128),
+                is_dsa_model=False,
+                is_compressed_kv_model=False,
+                req_to_token_pool=None,
+            )
+        get_pool_class.assert_any_call(kind="mha")
+        self.assertIs(type(pool), NPU310PTokenToKVPool)
+        self.assertEqual(pool.page_size, 64)
+
+    def test_310p_rejects_default_and_explicit_attention(self):
+        for overrides in ({}, {"attention_backend": "npu_310p"}):
+            with self.subTest(overrides=overrides):
+                with self.assertRaisesRegex(
+                    ValueError, r"cannot start serving on Ascend 310P.*KV storage.*P2b"
+                ):
+                    self.resolve(**overrides)
+
+    def test_non_310p_rejects_explicit_attention_before_npu_defaults(self):
+        self.platform = NPUSRTPlatform()
+        for field in (
+            "attention_backend",
+            "prefill_attention_backend",
+            "decode_attention_backend",
+            "speculative_draft_attention_backend",
+        ):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(
+                    ValueError, r"requires an Ascend 310P device.*KV storage.*P2b"
+                ):
+                    self.resolve(**{field: "npu_310p"})
+
+    def test_rejects_hicache_pd_speculation_and_parallel_configs(self):
+        rejected = (
+            ("enable_hierarchical_cache", True),
+            ("enable_lmcache", True),
+            ("disaggregation_mode", "prefill"),
+            ("disaggregation_decode_enable_offload_kvcache", True),
+            ("speculative_algorithm", "EAGLE"),
+            ("enable_unified_memory", True),
+            ("enable_kv_cache_sharding", True),
+            ("attn_cp_size", 2),
+            ("dcp_size", 2),
+            ("attn_dp_size", 2),
+            ("tp_size", 2),
+            ("cuda_graph_backend_decode", "full"),
+        )
+        with self.allow_storage_test():
+            for field, value in rejected:
+                with self.subTest(field=field):
+                    with self.assertRaises(ValueError):
+                        self.resolve(**{field: value})
 
 
 class TestNPU310PKVSetup(CustomTestCase):
-    def test_pool_class_is_only_selected_by_310p_platform(self):
-        platform = NPU310PSRTPlatform()
-        self.assertIs(
-            platform.get_kv_pool_cls(kind="mha"), NPU310PTokenToKVPool
-        )
-        self.assertIsNone(NPUSRTPlatform().get_kv_pool_cls(kind="mha"))
-
     def test_platform_discovery_uses_device_product_name(self):
         platform_module = sys.modules["sglang.srt.platforms"]
         get_device_name = Mock()
@@ -80,7 +203,9 @@ class TestNPU310PKVSetup(CustomTestCase):
             patch.object(platform_module, "is_sail_available", return_value=False),
             patch.object(platform_module, "_is_cuda_available", return_value=False),
             patch.object(platform_module, "_is_npu_available", return_value=True),
-            patch.object(platform_module.envs.SGLANG_PLATFORM, "get", return_value=None),
+            patch.object(
+                platform_module.envs.SGLANG_PLATFORM, "get", return_value=None
+            ),
         ):
             for name, expected in (
                 ("Ascend310P3", NPU310PSRTPlatform),
@@ -99,23 +224,7 @@ class TestNPU310PKVSetup(CustomTestCase):
         self.assertIn("npu_310p", ATTENTION_BACKENDS)
         self.assertIn("npu_310p", ATTENTION_BACKEND_CHOICES)
 
-    def test_platform_defaults_resolve_all_attention_phases(self):
-        args = make_platform_args()
-        NPU310PSRTPlatform().apply_server_args_defaults(args)
-        self.assertEqual(args.attention_backend, "npu_310p")
-        self.assertEqual(args.prefill_attention_backend, "npu_310p")
-        self.assertEqual(args.decode_attention_backend, "npu_310p")
-        self.assertTrue(args.disable_cuda_graph)
-        self.assertEqual(args.cuda_graph_config.decode.backend, "disabled")
-        self.assertEqual(args.cuda_graph_config.prefill.backend, "disabled")
-
-    def test_rejects_unsupported_page_sizes(self):
-        for page_size in (1, 32, 256):
-            with self.subTest(page_size=page_size):
-                with self.assertRaisesRegex(ValueError, "page_size 64 or 128"):
-                    NPU310PSRTPlatform().apply_server_args_defaults(
-                        make_platform_args(page_size=page_size)
-                    )
+    def test_geometry_rejects_unsupported_page_size(self):
         with self.assertRaisesRegex(ValueError, "page_size 64 or 128"):
             pool_geometry(1024, 1, 8, 128)
 
@@ -167,9 +276,7 @@ class TestNPU310PKVSetup(CustomTestCase):
             key = torch.arange(2 * 2 * 64, dtype=torch.float16).reshape(2, 2, 64)
             value = key + 1
             slots = torch.tensor([128, 129], dtype=torch.int64)
-            pool.set_kv_buffer(
-                types.SimpleNamespace(layer_id=1), slots, key, value
-            )
+            pool.set_kv_buffer(types.SimpleNamespace(layer_id=1), slots, key, value)
 
         self.assertEqual(len(writes), 1)
         self.assertEqual(writes[0]["slot_indices"].dtype, torch.int32)
@@ -237,27 +344,6 @@ class TestNPU310PKVSetup(CustomTestCase):
                 cache_k,
                 cache_v,
             )
-
-    def test_rejects_hicache_pd_speculation_and_parallel_configs(self):
-        rejected = (
-            ("enable_hierarchical_cache", True),
-            ("enable_lmcache", True),
-            ("disaggregation_mode", "prefill"),
-            ("disaggregation_decode_enable_offload_kvcache", True),
-            ("speculative_algorithm", "EAGLE"),
-            ("enable_unified_memory", True),
-            ("enable_kv_cache_sharding", True),
-            ("attn_cp_size", 2),
-            ("dcp_size", 2),
-            ("attn_dp_size", 2),
-            ("tp_size", 2),
-            ("cuda_graph_backend_decode", "full"),
-        )
-        for field, value in rejected:
-            with self.subTest(field=field):
-                args = make_platform_args(**{field: value})
-                with self.assertRaises(ValueError):
-                    NPU310PSRTPlatform().apply_server_args_defaults(args)
 
 
 if __name__ == "__main__":
