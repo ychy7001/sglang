@@ -144,8 +144,12 @@ class NPU310PAttentionBackend(AttentionBackend):
         columns = torch.arange(
             padded_context_len, dtype=torch.int32, device=self.device
         )
-        masked = columns[None, :] > row_ends[:, None]
-        dense_mask = masked
+        dense_mask = torch.zeros(
+            (padded_query_len, padded_context_len),
+            dtype=torch.float16,
+            device=self.device,
+        )
+        dense_mask.masked_fill_(columns[None, :] > row_ends[:, None], -torch.inf)
         blocked_mask = (
             dense_mask.reshape(1, padded_query_len, context_tiles, 16)
             .permute(0, 2, 1, 3)
