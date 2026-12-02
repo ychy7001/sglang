@@ -38,28 +38,6 @@ def handle_hardware_runtime_validation(server_args: Any):
     # immediately if the environment cannot honor that request. With the
     # flag unset, use_mlx() remains lazy and does not import MLX.
     use_mlx()
-    _reject_npu_310p_attention(resolving_view(server_args))
-
-
-def _reject_npu_310p_attention(cfg: Any) -> None:
-    if "npu_310p" not in (
-        cfg.attention_backend,
-        cfg.prefill_attention_backend,
-        cfg.decode_attention_backend,
-        cfg.speculative_draft_attention_backend,
-    ):
-        return
-
-    from sglang.srt.platforms import current_platform
-    from sglang.srt.platforms.npu import NPU310PSRTPlatform
-
-    reason = "P2a only provides KV storage; 310P attention is deferred to P2b."
-    device = cfg.device
-    if (device is not None and device.split(":", 1)[0] != "npu") or not isinstance(
-        current_platform, NPU310PSRTPlatform
-    ):
-        raise ValueError(f"npu_310p requires an Ascend 310P device. {reason}")
-    raise ValueError(f"npu_310p cannot start serving on Ascend 310P. {reason}")
 
 
 def handle_npu_backends(server_args: Any):
@@ -187,7 +165,6 @@ def handle_platform_defaults(server_args: Any):
         f"platform:{current_platform.device_name}",
         current_platform.apply_server_args_defaults,
     )
-    _reject_npu_310p_attention(resolving_view(server_args))
 
 
 def handle_symm_mem_device_support(server_args: Any):
