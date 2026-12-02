@@ -583,6 +583,74 @@ class TestNPU310PAttention(CustomTestCase):
             )
         self.assertEqual(self.events, [])
 
+    def test_qwen3_310p_selects_unfused_qkv_preparation(self):
+        from sglang.srt.models import qwen3
+
+        expected = (torch.tensor(1), torch.tensor(2), torch.tensor(3))
+        native_prepare = Mock(return_value=expected)
+        fused_prepare = Mock()
+        attention = types.SimpleNamespace(forward_prepare_native=native_prepare)
+        with (
+            patch.object(qwen3, "_is_npu_310p", return_value=True),
+            patch.object(qwen3, "split_qkv_rmsnorm_rope", fused_prepare),
+        ):
+            result = qwen3.Qwen3Attention.forward_prepare_npu(
+                attention, torch.tensor([0]), torch.tensor([1]), object()
+            )
+
+        self.assertIs(result, expected)
+        native_prepare.assert_called_once()
+        fused_prepare.assert_not_called()
+
+    def test_qwen3_other_npu_keeps_fused_qkv_preparation(self):
+        from sglang.srt.models import qwen3
+
+        qkv = torch.zeros((1, 4), dtype=torch.float16)
+        expected = (torch.tensor(1), torch.tensor(2), torch.tensor(3))
+        fused_prepare = Mock(return_value=expected)
+        rotary_emb = types.SimpleNamespace(
+            get_cos_sin_with_position=Mock(),
+            position_sin=torch.tensor([0]),
+            position_cos=torch.tensor([1]),
+        )
+        q_norm = types.SimpleNamespace(
+            variance_epsilon=1e-6, weight=torch.tensor([2.0])
+        )
+        k_norm = types.SimpleNamespace(weight=torch.tensor([3.0]))
+        attention = types.SimpleNamespace(
+            qkv_proj=Mock(return_value=(qkv, None)),
+            start_layer=0,
+            attn=types.SimpleNamespace(layer_id=0),
+            rotary_emb=rotary_emb,
+            q_size=2,
+            kv_size=1,
+            head_dim=2,
+            q_norm=q_norm,
+            k_norm=k_norm,
+        )
+        with (
+            patch.object(qwen3, "_is_npu_310p", return_value=False),
+            patch.object(qwen3, "split_qkv_rmsnorm_rope", fused_prepare),
+        ):
+            result = qwen3.Qwen3Attention.forward_prepare_npu(
+                attention, torch.tensor([0]), torch.tensor([1]), object()
+            )
+
+        self.assertIs(result, expected)
+        fused_prepare.assert_called_once_with(
+            qkv,
+            rotary_emb.position_sin,
+            rotary_emb.position_cos,
+            2,
+            1,
+            2,
+            eps=q_norm.variance_epsilon,
+            q_weight=q_norm.weight,
+            k_weight=k_norm.weight,
+            q_bias=None,
+            k_bias=None,
+        )
+
 if __name__ == "__main__":
     import unittest
 

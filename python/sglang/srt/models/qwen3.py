@@ -78,6 +78,13 @@ _is_npu = is_npu()
 _is_gfx95 = is_gfx95_supported()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 
+
+def _is_npu_310p():
+    from sglang.srt.platforms.npu import NPU310PSRTPlatform
+
+    return isinstance(current_platform, NPU310PSRTPlatform)
+
+
 _has_fused_qk_norm_mrope = False
 _has_fused_qk_norm_rope = False
 if _use_aiter:
@@ -98,8 +105,12 @@ if _use_aiter:
     except ImportError:
         pass
 
+split_qkv_rmsnorm_rope = None
 if _is_npu:
-    from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
+    try:
+        from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
+    except ImportError:
+        pass
 
     from sglang.srt.hardware_backend.npu.cmo import get_cmo_stream, wait_cmo_stream
 
@@ -438,6 +449,13 @@ class Qwen3Attention(nn.Module):
         return q, k, v
 
     def forward_prepare_npu(self, positions, hidden_states, forward_batch):
+        if _is_npu_310p() or split_qkv_rmsnorm_rope is None:
+            return self.forward_prepare_native(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+            )
+
         qkv, _ = self.qkv_proj(hidden_states)
 
         if self.attn.layer_id == self.start_layer:
