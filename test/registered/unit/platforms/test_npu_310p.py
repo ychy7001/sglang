@@ -281,16 +281,18 @@ class TestNPU310PKVSetup(CustomTestCase):
             value = key + 1
             slots = torch.tensor([128, 129], dtype=torch.int64)
             with patch.object(torch.Tensor, "item", side_effect=AssertionError):
-                pool.set_kv_buffer(
-                    types.SimpleNamespace(layer_id=1), KVWriteLoc(slots), key, value
-                )
+                for loc_info in (slots, KVWriteLoc(slots)):
+                    pool.set_kv_buffer(
+                        types.SimpleNamespace(layer_id=1), loc_info, key, value
+                    )
 
-        self.assertEqual(len(writes), 1)
-        torch.testing.assert_close(writes[0]["slot_indices"], slots.to(torch.int32))
-        self.assertTrue(writes[0]["key"].is_contiguous())
-        self.assertTrue(writes[0]["value"].is_contiguous())
-        self.assertIs(writes[0]["key_cache"], pool.k_buffer[1])
-        self.assertIs(writes[0]["value_cache"], pool.v_buffer[1])
+        self.assertEqual(len(writes), 2)
+        for write in writes:
+            torch.testing.assert_close(write["slot_indices"], slots.to(torch.int32))
+            self.assertTrue(write["key"].is_contiguous())
+            self.assertTrue(write["value"].is_contiguous())
+            self.assertIs(write["key_cache"], pool.k_buffer[1])
+            self.assertIs(write["value_cache"], pool.v_buffer[1])
 
     def test_rejects_transfer_and_move_interfaces(self):
         def empty_with_format(*, size, dtype, device, acl_format):
