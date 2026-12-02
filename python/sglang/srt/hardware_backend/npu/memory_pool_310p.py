@@ -6,8 +6,8 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.kv_pool_310p_utils import pool_geometry
 from sglang.srt.mem_cache.memory_pool import (
     GPU_MEMORY_TYPE_KV_CACHE,
+    KVWriteLoc,
     MHATokenToKVPool,
-    unwrap_write_loc,
 )
 
 
@@ -37,16 +37,23 @@ class NPU310PTokenToKVPool(MHATokenToKVPool):
         post_capture_active: bool = False,
         allocation_label: str | None = None,
     ):
+        if size < 0:
+            raise ValueError(
+                f"310P KV cache requires nonnegative capacity, got {size}."
+            )
         num_blocks, folded_head_width = pool_geometry(
             size, page_size, head_num, head_dim
         )
+        if num_blocks * page_size - 1 > torch.iinfo(torch.int32).max:
+            raise ValueError(
+                "310P KV cache capacity exceeds the int32 slot upper bound."
+            )
         if dtype != torch.float16:
             raise ValueError(f"310P KV cache requires float16, got {dtype}.")
         if (v_head_dim if v_head_dim is not None else head_dim) != head_dim:
             raise ValueError("310P KV cache requires equal K and V head dimensions.")
         if any(
-            value is not None
-            for value in (swa_head_num, swa_head_dim, swa_v_head_dim)
+            value is not None for value in (swa_head_num, swa_head_dim, swa_v_head_dim)
         ):
             raise ValueError("310P KV cache does not support SWA pool geometry.")
         if enable_kv_cache_copy:
@@ -133,7 +140,7 @@ class NPU310PTokenToKVPool(MHATokenToKVPool):
     def set_kv_buffer(
         self,
         layer,
-        loc_info,
+        loc_info: KVWriteLoc,
         cache_k: torch.Tensor,
         cache_v: torch.Tensor,
         k_scale=None,
@@ -165,28 +172,16 @@ class NPU310PTokenToKVPool(MHATokenToKVPool):
                 f"{tuple(cache_k.shape[1:])}."
             )
 
-        loc, _, _ = unwrap_write_loc(loc_info)
+        loc = loc_info.loc
         if loc.dtype not in (torch.int32, torch.int64):
-            raise TypeError(f"310P KV slot indices must be int32/int64, got {loc.dtype}.")
+            raise TypeError(
+                f"310P KV slot indices must be int32/int64, got {loc.dtype}."
+            )
         if loc.numel() != cache_k.shape[0]:
             raise ValueError(
                 f"310P KV slot count {loc.numel()} does not match token rows "
                 f"{cache_k.shape[0]}."
             )
-        if loc.numel():
-            min_slot = int(loc.min().item())
-            max_slot = int(loc.max().item())
-            physical_slot_count = self.num_blocks * self.page_size
-            if min_slot < 0 or max_slot >= physical_slot_count:
-                raise ValueError(
-                    f"310P KV slots must be in [0, {physical_slot_count}), got "
-                    f"[{min_slot}, {max_slot}]."
-                )
-            if max_slot > 2**31 - 1:
-                raise ValueError(
-                    f"310P KV slot {max_slot} exceeds the int32 upper bound."
-                )
-
         if layer_id_override is None:
             if layer is None:
                 raise ValueError("310P KV writes require a layer or layer_id_override.")

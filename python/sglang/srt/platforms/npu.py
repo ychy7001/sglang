@@ -115,7 +115,6 @@ class NPU310PSRTPlatform(NPUSRTPlatform):
         from sglang.srt.model_executor.cuda_graph_config import (
             Backend,
             Phase,
-            default_cuda_graph_config,
             with_phase,
         )
 
@@ -144,6 +143,7 @@ class NPU310PSRTPlatform(NPUSRTPlatform):
                 cfg.speculative_draft_model_path is not None,
             ),
             ("--enable-unified-memory", cfg.enable_unified_memory),
+            ("--enable-memory-saver", cfg.enable_memory_saver),
             ("--enable-page-major-kv-layout", cfg.enable_page_major_kv_layout),
             ("--enable-kv-cache-sharding", cfg.enable_kv_cache_sharding),
             ("--enable-dsa-cache-layer-split", cfg.enable_dsa_cache_layer_split),
@@ -170,15 +170,14 @@ class NPU310PSRTPlatform(NPUSRTPlatform):
             ),
             (
                 "--unified-cache-external-linker-config",
-                getattr(cfg, "unified_cache_external_linker_config", None)
-                is not None,
+                getattr(cfg, "unified_cache_external_linker_config", None) is not None,
             ),
         )
         for name, enabled in unsupported:
             if enabled:
                 raise ValueError(f"310P KV pool does not support {name}.")
 
-        locked = getattr(server_args, "_cuda_graph_config_locked", set())
+        locked = server_args._cuda_graph_config_locked
         for name, enabled in (
             ("--cuda-graph-backend-decode", cfg.cuda_graph_backend_decode),
             ("--cuda-graph-backend-prefill", cfg.cuda_graph_backend_prefill),
@@ -187,38 +186,23 @@ class NPU310PSRTPlatform(NPUSRTPlatform):
                 raise ValueError(f"310P KV pool does not support {name}.")
 
         graph_config = cfg.cuda_graph_config
-        if isinstance(graph_config, dict):
-            for phase, phase_config in graph_config.items():
-                backend = phase_config.get("backend")
-                if backend not in (None, Backend.DISABLED, "disabled"):
-                    raise ValueError(
-                        f"310P KV pool does not support CUDA graph capture; "
-                        f"{phase} backend is {backend!r}."
-                    )
-        elif graph_config is not None:
-            for phase in Phase.ALL:
-                if (phase, "backend") not in locked:
-                    continue
-                backend = getattr(graph_config, phase).backend
-                if backend != Backend.DISABLED:
-                    raise ValueError(
-                        f"310P KV pool does not support CUDA graph capture; "
-                        f"{phase} backend is {backend!r}."
-                    )
+        for phase in Phase.ALL:
+            if (phase, "backend") not in locked:
+                continue
+            backend = getattr(graph_config, phase).backend
+            if backend != Backend.DISABLED:
+                raise ValueError(
+                    f"310P KV pool does not support CUDA graph capture; "
+                    f"{phase} backend is {backend!r}."
+                )
 
         if cfg.page_size is not None and cfg.page_size not in (64, 128):
             raise ValueError(
                 f"310P KV pool requires page_size 64 or 128, got {cfg.page_size}."
             )
 
-        if graph_config is None or isinstance(graph_config, dict):
-            graph_config = default_cuda_graph_config()
-        graph_config = with_phase(
-            graph_config, Phase.DECODE, backend=Backend.DISABLED
-        )
-        graph_config = with_phase(
-            graph_config, Phase.PREFILL, backend=Backend.DISABLED
-        )
+        graph_config = with_phase(graph_config, Phase.DECODE, backend=Backend.DISABLED)
+        graph_config = with_phase(graph_config, Phase.PREFILL, backend=Backend.DISABLED)
 
         server_args.attention_backend = "npu_310p"
         server_args.prefill_attention_backend = "npu_310p"
