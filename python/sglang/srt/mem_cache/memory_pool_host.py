@@ -63,12 +63,18 @@ elif _is_xpu:
     )
 
 if _is_npu:
-    from sgl_kernel_npu.operators.mem_cache import (
-        transfer_kv_all_layer_kv_split,
-        transfer_kv_all_layer_kv_split_lf_pf,
-        transfer_kv_per_layer_kv_split,
-        transfer_kv_per_layer_kv_split_pf_lf,
-    )
+    try:
+        from sgl_kernel_npu.operators.mem_cache import (
+            transfer_kv_all_layer_kv_split,
+            transfer_kv_all_layer_kv_split_lf_pf,
+            transfer_kv_per_layer_kv_split,
+            transfer_kv_per_layer_kv_split_pf_lf,
+        )
+    except ImportError:
+        transfer_kv_all_layer_kv_split = None
+        transfer_kv_all_layer_kv_split_lf_pf = None
+        transfer_kv_per_layer_kv_split = None
+        transfer_kv_per_layer_kv_split_pf_lf = None
 
 logger = logging.getLogger(__name__)
 
