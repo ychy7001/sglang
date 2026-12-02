@@ -15,11 +15,16 @@ from sglang.srt.arg_groups import platform_hook
 from sglang.srt.arg_groups.choices import ATTENTION_BACKEND_CHOICES
 from sglang.srt.arg_groups.model_override_base import model_config_of
 from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.hardware_backend.npu.attention.attention_310p_backend import (
+    NPU310PAttentionBackend,
+)
 from sglang.srt.hardware_backend.npu.kv_pool_310p_utils import pool_geometry
 from sglang.srt.hardware_backend.npu.memory_pool_310p import NPU310PTokenToKVPool
 from sglang.srt.layers.attention.attention_registry import ATTENTION_BACKENDS
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.platforms import _resolve_platform
 from sglang.srt.platforms.npu import NPU310PSRTPlatform, NPUSRTPlatform
 from sglang.srt.runtime_context import create_context, use_context
@@ -340,6 +345,243 @@ class TestNPU310PKVSetup(CustomTestCase):
                         enable_memory_saver=False,
                     )
 
+
+class TestNPU310PAttention(CustomTestCase):
+    def setUp(self):
+        self.events = []
+        self.cast_inputs = []
+        self.operator_calls = []
+
+        def reshape_and_cache(**kwargs):
+            self.events.append("write")
+            self.operator_calls.append(("write", kwargs))
+
+        def paged_attention(**kwargs):
+            self.events.append("decode")
+            self.operator_calls.append(("decode", kwargs))
+            kwargs["out"].fill_(1)
+
+        def paged_attention_splitfuse(**kwargs):
+            self.events.append("extend")
+            self.operator_calls.append(("extend", kwargs))
+            kwargs["out"].fill_(1)
+
+        def format_cast(tensor, acl_format):
+            self.events.append("cast")
+            self.cast_inputs.append((tensor, acl_format))
+            return tensor
+
+        fake_torch_npu = types.ModuleType("torch_npu")
+        fake_torch_npu.empty_with_format = lambda *, size, dtype, device, acl_format: (
+            torch.empty(size, dtype=dtype, device="cpu")
+        )
+        fake_torch_npu._npu_reshape_and_cache = reshape_and_cache
+        fake_torch_npu._npu_paged_attention = paged_attention
+        fake_torch_npu._npu_paged_attention_splitfuse = paged_attention_splitfuse
+        fake_torch_npu.npu_format_cast = format_cast
+        self.enterContext(patch.dict(sys.modules, {"torch_npu": fake_torch_npu}))
+
+        self.req_to_token = torch.zeros((4, 130), dtype=torch.int32)
+        self.req_to_token[1] = torch.arange(128, 258, dtype=torch.int32)
+        self.req_to_token[2] = torch.arange(320, 450, dtype=torch.int32)
+        self.req_to_token[3] = torch.arange(64, 194, dtype=torch.int32)
+        self.req_pool = types.SimpleNamespace(req_to_token=self.req_to_token)
+        self.kv_pool = NPU310PTokenToKVPool(
+            size=512,
+            page_size=64,
+            dtype=torch.float16,
+            head_num=1,
+            head_dim=16,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        model_config = types.SimpleNamespace(
+            attention_arch=AttentionArch.MHA, hf_config=types.SimpleNamespace()
+        )
+        model_runner = types.SimpleNamespace(
+            model_config=model_config,
+            is_hybrid_swa=False,
+            req_to_token_pool=self.req_pool,
+            token_to_kv_pool=self.kv_pool,
+            device="cpu",
+            page_size=64,
+        )
+        with (
+            patch(
+                "sglang.srt.hardware_backend.npu.attention.attention_310p_backend."
+                "is_deepseek_dsa",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.attention.attention_310p_backend."
+                "mambaish_config",
+                return_value=None,
+            ),
+        ):
+            self.backend = NPU310PAttentionBackend(model_runner)
+        self.build_mask = self.enterContext(
+            patch.object(
+                self.backend,
+                "_build_splitfuse_mask",
+                wraps=self.backend._build_splitfuse_mask,
+            )
+        )
+
+    def make_batch(self, mode, contexts, query_lens=None):
+        batch_size = len(contexts)
+        query_tokens = sum(query_lens) if query_lens is not None else batch_size
+        return types.SimpleNamespace(
+            forward_mode=mode,
+            batch_size=batch_size,
+            req_pool_indices=torch.arange(1, batch_size + 1, dtype=torch.int64),
+            seq_lens=torch.tensor(contexts, dtype=torch.int64),
+            seq_lens_cpu=torch.tensor(contexts, dtype=torch.int64),
+            extend_seq_lens_cpu=query_lens,
+            extend_num_tokens=(query_tokens if query_lens is not None else None),
+            out_cache_loc=torch.arange(64, 64 + query_tokens, dtype=torch.int64),
+        )
+
+    @staticmethod
+    def make_layer(layer_id=0):
+        return types.SimpleNamespace(
+            layer_id=layer_id,
+            tp_q_head_num=2,
+            tp_k_head_num=1,
+            tp_v_head_num=1,
+            qk_head_dim=16,
+            v_head_dim=16,
+            scaling=0.25,
+        )
+
+    @staticmethod
+    def make_qkv(rows):
+        return (
+            torch.zeros((rows, 2, 16), dtype=torch.float16),
+            torch.zeros((rows, 1, 16), dtype=torch.float16),
+            torch.zeros((rows, 1, 16), dtype=torch.float16),
+        )
+
+    def test_metadata_keeps_contexts_and_non_cumulative_mixed_qlens(self):
+        batch = self.make_batch(ForwardMode.MIXED, [65, 32], [2, 1])
+        self.backend.init_forward_metadata(batch)
+
+        metadata = self.backend.forward_metadata
+        self.assertTrue(torch.equal(metadata.req_pool_indices, batch.req_pool_indices))
+        self.assertEqual(metadata.seq_lens.dtype, torch.int32)
+        self.assertEqual(metadata.seq_lens.device.type, "cpu")
+        self.assertEqual(metadata.seq_lens.tolist(), [65, 32])
+        self.assertEqual(metadata.extend_seq_lens_cpu.dtype, torch.int32)
+        self.assertEqual(metadata.extend_seq_lens_cpu.device.type, "cpu")
+        self.assertEqual(metadata.extend_seq_lens_cpu.tolist(), [2, 1])
+
+    def test_block_table_converts_page_slots_and_zeroes_short_rows(self):
+        batch = self.make_batch(ForwardMode.DECODE, [65, 64, 32])
+        batch.req_pool_indices = torch.tensor([2, 1, 3])
+        self.backend.init_forward_metadata(batch)
+
+        table = self.backend.forward_metadata.block_table
+        expected = torch.tensor([[5, 6], [2, 0], [1, 0]], dtype=torch.int32)
+        torch.testing.assert_close(table, expected)
+        self.assertTrue(table.is_contiguous())
+
+    def test_extend_mask_is_causal_cast_once_and_shared_across_layers(self):
+        batch = self.make_batch(ForwardMode.EXTEND, [18, 3], [2, 1])
+        self.backend.init_forward_metadata(batch)
+        first_mask = self.backend.forward_metadata.mask
+
+        self.assertEqual(len(self.cast_inputs), 1)
+        cast_input, acl_format = self.cast_inputs[0]
+        self.assertEqual(acl_format, 29)
+        self.assertEqual(tuple(cast_input.shape), (1, 2, 16, 16))
+        self.assertTrue(cast_input.is_contiguous())
+        self.assertEqual(cast_input.dtype, torch.float16)
+        dense = cast_input[0].transpose(0, 1).reshape(16, 32)
+        for row_index, visible in enumerate((17, 18, 3)):
+            self.assertTrue(dense[row_index, :visible].eq(0).all())
+            self.assertTrue(dense[row_index, visible:].isneginf().all())
+        self.assertTrue(dense[3:].eq(0).all())
+
+        for layer_id in (0, 1):
+            self.backend.forward(
+                *self.make_qkv(3), self.make_layer(layer_id), batch
+            )
+        split_calls = [
+            kwargs for kind, kwargs in self.operator_calls if kind == "extend"
+        ]
+        self.assertEqual(len(split_calls), 2)
+        self.assertIs(split_calls[0]["mask"], first_mask)
+        self.assertIs(split_calls[1]["mask"], first_mask)
+        self.build_mask.assert_called_once()
+        self.assertEqual(len(self.cast_inputs), 1)
+        self.assertEqual(self.events, ["cast", "write", "extend", "write", "extend"])
+
+        self.backend.init_forward_metadata(
+            self.make_batch(ForwardMode.EXTEND, [19, 3], [2, 1])
+        )
+        self.assertEqual(self.build_mask.call_count, 2)
+        self.assertEqual(len(self.cast_inputs), 2)
+        self.assertIsNot(self.backend.forward_metadata.mask, first_mask)
+
+    def test_decode_uses_paged_attention_without_building_a_mask(self):
+        batch = self.make_batch(ForwardMode.DECODE, [65, 32])
+        self.backend.init_forward_metadata(batch)
+        self.events.clear()
+
+        q, k, v = self.make_qkv(2)
+        output = self.backend.forward(q.flatten(1), k, v, self.make_layer(1), batch)
+
+        self.assertEqual(tuple(output.shape), (2, 32))
+        self.assertEqual(self.events, ["write", "decode"])
+        self.build_mask.assert_not_called()
+        self.assertEqual(self.cast_inputs, [])
+        write_call, read_call = (kwargs for _, kwargs in self.operator_calls)
+        self.assertEqual(write_call["slot_indices"].tolist(), [64, 65])
+        self.assertIs(write_call["key_cache"], self.kv_pool.k_buffer[1])
+        self.assertIs(write_call["value_cache"], self.kv_pool.v_buffer[1])
+        self.assertIs(read_call["key_cache"], write_call["key_cache"])
+        self.assertIs(read_call["value_cache"], write_call["value_cache"])
+        self.assertEqual(read_call["query"].shape, (2, 2, 16))
+
+    def test_mixed_dispatch_uses_splitfuse_with_one_token_decode_tail(self):
+        batch = self.make_batch(ForwardMode.MIXED, [65, 32, 64], [2, 1, 1])
+        with patch(
+            "sglang.srt.layers.attention.base_attn_backend.is_npu", return_value=True
+        ):
+            self.backend.init_forward_metadata(batch)
+            for layer_id in (0, 1):
+                self.backend.forward(
+                    *self.make_qkv(4), self.make_layer(layer_id), batch
+                )
+        self.build_mask.assert_called_once()
+
+        self.assertEqual(self.events, ["cast", "write", "extend", "write", "extend"])
+        for split_call in (self.operator_calls[1][1], self.operator_calls[3][1]):
+            self.assertEqual(split_call["seq_len"].tolist(), [2, 1, 1])
+            self.assertIs(split_call["mask"], self.cast_inputs[0][0])
+            self.assertEqual(tuple(split_call["query"].shape), (4, 2, 16))
+            self.assertEqual(tuple(split_call["out"].shape), (4, 2, 16))
+
+    def test_query_kv_and_slot_rows_must_match_before_any_write(self):
+        batch = self.make_batch(ForwardMode.EXTEND, [5], [2])
+        self.backend.init_forward_metadata(batch)
+        self.events.clear()
+        q, k, v = self.make_qkv(1)
+
+        with self.assertRaisesRegex(ValueError, "Q/K/V/slot rows must equal 2"):
+            self.backend.forward(q, k, v, self.make_layer(), batch)
+        self.assertEqual(self.events, [])
+
+    def test_attention_rejects_skipping_the_cache_write(self):
+        batch = self.make_batch(ForwardMode.DECODE, [5])
+        self.backend.init_forward_metadata(batch)
+        self.events.clear()
+
+        with self.assertRaisesRegex(NotImplementedError, "requires an eager KV write"):
+            self.backend.forward(
+                *self.make_qkv(1), self.make_layer(), batch, save_kv_cache=False
+            )
+        self.assertEqual(self.events, [])
 
 if __name__ == "__main__":
     import unittest
