@@ -24,7 +24,7 @@ from sglang.srt.platforms.interface import SRTPlatform
 from sglang.srt.platforms.mlu import MluSRTPlatform
 from sglang.srt.platforms.mps import MpsSRTPlatform
 from sglang.srt.platforms.musa import MusaSRTPlatform
-from sglang.srt.platforms.npu import NPUSRTPlatform
+from sglang.srt.platforms.npu import NPU310PSRTPlatform, NPUSRTPlatform
 from sglang.srt.platforms.rocm import RocmSRTPlatform
 from sglang.srt.platforms.sail import SailSRTPlatform, is_sail_available
 from sglang.srt.platforms.xpu import XpuSRTPlatform
@@ -166,6 +166,12 @@ def _resolve_platform() -> SRTPlatform:
             )
             return CudaSRTPlatform()
         if _is_npu_available():
+            device_name = str(torch.npu.get_device_name(0)).lower()
+            if "310p" in device_name:
+                logger.debug(
+                    "No platform plugin detected. Using NPU310P SRTPlatform defaults."
+                )
+                return NPU310PSRTPlatform()
             logger.debug("No platform plugin detected. Using NPU SRTPlatform defaults.")
             return NPUSRTPlatform()
         if _is_rocm_available():

@@ -112,6 +112,7 @@ ATTENTION_BACKEND_CHOICES = [
     # Other platforms
     "intel_amx",
     "ascend",
+    "npu_310p",
     "intel_xpu",
     "mlu",
 ]
