@@ -566,6 +566,8 @@ class TestNPU310PAttention(CustomTestCase):
             )
         self.assertEqual(self.events, [])
 
+
+class TestNPU310PQwen3Preparation(CustomTestCase):
     def test_qwen3_310p_selects_unfused_qkv_preparation(self):
         from sglang.srt.models import qwen3
 
