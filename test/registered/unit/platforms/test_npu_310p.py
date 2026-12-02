@@ -478,12 +478,12 @@ class TestNPU310PAttention(CustomTestCase):
         self.assertEqual(acl_format, 29)
         self.assertEqual(tuple(cast_input.shape), (1, 2, 16, 16))
         self.assertTrue(cast_input.is_contiguous())
-        self.assertEqual(cast_input.dtype, torch.bool)
+        self.assertEqual(cast_input.dtype, torch.float16)
         dense = cast_input[0].transpose(0, 1).reshape(16, 32)
         for row_index, visible in enumerate((17, 18, 3)):
-            self.assertFalse(dense[row_index, :visible].any())
-            self.assertTrue(dense[row_index, visible:].all())
-        self.assertFalse(dense[3:].any())
+            self.assertTrue((dense[row_index, :visible] == 0).all())
+            self.assertTrue(torch.isneginf(dense[row_index, visible:]).all())
+        self.assertTrue((dense[3:] == 0).all())
 
         for layer_id in (0, 1):
             self.backend.forward(
