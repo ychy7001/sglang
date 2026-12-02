@@ -176,6 +176,15 @@ def create_ascend_backend(runner):
     return AscendAttnBackend(runner)
 
 
+@register_attention_backend("npu_310p")
+def create_npu_310p_backend(runner):
+    from sglang.srt.hardware_backend.npu.attention.attention_310p_backend import (
+        NPU310PAttentionBackend,
+    )
+
+    return NPU310PAttentionBackend(runner)
+
+
 @register_attention_backend("dsa")
 def create_dsa_backend(runner):
     if _is_sail:
