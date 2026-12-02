@@ -2,7 +2,7 @@
 
 import sys
 import types
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -69,8 +69,9 @@ class TestNPU310PKVSetup(CustomTestCase):
 
     def test_platform_discovery_uses_device_product_name(self):
         platform_module = sys.modules["sglang.srt.platforms"]
+        get_device_name = Mock()
         fake_torch = types.SimpleNamespace(
-            npu=types.SimpleNamespace(get_device_name=lambda _: "310P3")
+            npu=types.SimpleNamespace(get_device_name=get_device_name)
         )
         with (
             patch.object(platform_module, "torch", fake_torch),
@@ -79,9 +80,20 @@ class TestNPU310PKVSetup(CustomTestCase):
             patch.object(platform_module, "is_sail_available", return_value=False),
             patch.object(platform_module, "_is_cuda_available", return_value=False),
             patch.object(platform_module, "_is_npu_available", return_value=True),
+            patch.object(platform_module.envs.SGLANG_PLATFORM, "get", return_value=None),
         ):
-            with patch.object(platform_module.envs.SGLANG_PLATFORM, "get", return_value=None):
-                self.assertIsInstance(_resolve_platform(), NPU310PSRTPlatform)
+            for name, expected in (
+                ("Ascend310P3", NPU310PSRTPlatform),
+                ("Ascend310P", NPU310PSRTPlatform),
+                ("Ascend910B", NPUSRTPlatform),
+                ("Ascend910B4", NPUSRTPlatform),
+                ("Ascend910C", NPUSRTPlatform),
+            ):
+                with self.subTest(name=name):
+                    get_device_name.reset_mock()
+                    get_device_name.return_value = name
+                    self.assertIs(type(_resolve_platform()), expected)
+                    get_device_name.assert_called_once_with(0)
 
     def test_backend_name_is_registered_and_allowed(self):
         self.assertIn("npu_310p", ATTENTION_BACKENDS)
