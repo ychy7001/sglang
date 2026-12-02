@@ -6,8 +6,8 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.kv_pool_310p_utils import pool_geometry
 from sglang.srt.mem_cache.memory_pool import (
     GPU_MEMORY_TYPE_KV_CACHE,
-    KVWriteLoc,
     MHATokenToKVPool,
+    unwrap_write_loc,
 )
 
 
@@ -140,7 +140,7 @@ class NPU310PTokenToKVPool(MHATokenToKVPool):
     def set_kv_buffer(
         self,
         layer,
-        loc_info: KVWriteLoc,
+        loc_info,
         cache_k: torch.Tensor,
         cache_v: torch.Tensor,
         k_scale=None,
@@ -172,7 +172,7 @@ class NPU310PTokenToKVPool(MHATokenToKVPool):
                 f"{tuple(cache_k.shape[1:])}."
             )
 
-        loc = loc_info.loc
+        loc, _, _ = unwrap_write_loc(loc_info)
         if loc.dtype not in (torch.int32, torch.int64):
             raise TypeError(
                 f"310P KV slot indices must be int32/int64, got {loc.dtype}."
