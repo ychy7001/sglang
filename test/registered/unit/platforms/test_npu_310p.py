@@ -1,17 +1,15 @@
-"""CPU-only checks for the Ascend 310P KV pool setup."""
+"""CPU-only checks for Ascend 310P KV storage and eager attention."""
 
 import json
 import sys
 import tempfile
 import types
-from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import torch
 
 from sglang.srt import platforms
-from sglang.srt.arg_groups import platform_hook
 from sglang.srt.arg_groups.choices import ATTENTION_BACKEND_CHOICES
 from sglang.srt.arg_groups.model_override_base import model_config_of
 from sglang.srt.arg_groups.overrides import resolution_result
@@ -74,15 +72,8 @@ class TestNPU310PServerArgs(CustomTestCase):
             args.resolve_once()
         return args
 
-    @contextmanager
-    def allow_storage_test(self):
-        # Only bypass the serving gate; keep the defaults and validation pipeline.
-        with patch.object(platform_hook, "_reject_npu_310p_attention"):
-            yield
-
     def test_platform_defaults_resolve_all_attention_phases(self):
-        with self.allow_storage_test():
-            args = self.resolve()
+        args = self.resolve()
         for field in (
             "attention_backend",
             "prefill_attention_backend",
@@ -95,12 +86,14 @@ class TestNPU310PServerArgs(CustomTestCase):
         self.assertEqual(graph.decode.backend, Backend.DISABLED)
         self.assertEqual(graph.prefill.backend, Backend.DISABLED)
 
+        explicit = self.resolve(attention_backend="npu_310p")
+        self.assertEqual(resolution_result(explicit, "attention_backend"), "npu_310p")
+
     def test_page_sizes_through_server_args(self):
-        with self.allow_storage_test():
-            for page_size in (64, 128):
-                with self.subTest(page_size=page_size):
-                    args = self.resolve(page_size=page_size)
-                    self.assertEqual(resolution_result(args, "page_size"), page_size)
+        for page_size in (64, 128):
+            with self.subTest(page_size=page_size):
+                args = self.resolve(page_size=page_size)
+                self.assertEqual(resolution_result(args, "page_size"), page_size)
         for page_size in (1, 32, 256):
             with self.subTest(page_size=page_size):
                 with self.assertRaisesRegex(ValueError, "page_size 64 or 128"):
@@ -109,8 +102,7 @@ class TestNPU310PServerArgs(CustomTestCase):
     def test_core_constructs_mha_pool_from_platform_hook(self):
         from sglang.srt.mem_cache import kv_cache_configurator as kcc
 
-        with self.allow_storage_test():
-            args = self.resolve(page_size=64)
+        args = self.resolve(page_size=64)
         context = create_context(args, role="test")
         configurator = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
         configurator.model_config = model_config_of(args)
@@ -148,28 +140,6 @@ class TestNPU310PServerArgs(CustomTestCase):
         self.assertIs(type(pool), NPU310PTokenToKVPool)
         self.assertEqual(pool.page_size, 64)
 
-    def test_310p_rejects_default_and_explicit_attention(self):
-        for overrides in ({}, {"attention_backend": "npu_310p"}):
-            with self.subTest(overrides=overrides):
-                with self.assertRaisesRegex(
-                    ValueError, r"cannot start serving on Ascend 310P.*KV storage.*P2b"
-                ):
-                    self.resolve(**overrides)
-
-    def test_non_310p_rejects_explicit_attention_before_npu_defaults(self):
-        self.platform = NPUSRTPlatform()
-        for field in (
-            "attention_backend",
-            "prefill_attention_backend",
-            "decode_attention_backend",
-            "speculative_draft_attention_backend",
-        ):
-            with self.subTest(field=field):
-                with self.assertRaisesRegex(
-                    ValueError, r"requires an Ascend 310P device.*KV storage.*P2b"
-                ):
-                    self.resolve(**{field: "npu_310p"})
-
     def test_rejects_memory_saver(self):
         with self.assertRaisesRegex(ValueError, "--enable-memory-saver"):
             self.resolve(enable_memory_saver=True)
@@ -193,11 +163,10 @@ class TestNPU310PServerArgs(CustomTestCase):
             ("tp_size", 2),
             ("cuda_graph_backend_decode", "full"),
         )
-        with self.allow_storage_test():
-            for field, value in rejected:
-                with self.subTest(field=field):
-                    with self.assertRaises(ValueError):
-                        self.resolve(**{field: value})
+        for field, value in rejected:
+            with self.subTest(field=field):
+                with self.assertRaises(ValueError):
+                    self.resolve(**{field: value})
 
 
 class TestNPU310PKVSetup(CustomTestCase):
@@ -495,12 +464,12 @@ class TestNPU310PAttention(CustomTestCase):
         self.assertEqual(acl_format, 29)
         self.assertEqual(tuple(cast_input.shape), (1, 2, 16, 16))
         self.assertTrue(cast_input.is_contiguous())
-        self.assertEqual(cast_input.dtype, torch.float16)
+        self.assertEqual(cast_input.dtype, torch.bool)
         dense = cast_input[0].transpose(0, 1).reshape(16, 32)
         for row_index, visible in enumerate((17, 18, 3)):
-            self.assertTrue(dense[row_index, :visible].eq(0).all())
-            self.assertTrue(dense[row_index, visible:].isneginf().all())
-        self.assertTrue(dense[3:].eq(0).all())
+            self.assertFalse(dense[row_index, :visible].any())
+            self.assertTrue(dense[row_index, visible:].all())
+        self.assertFalse(dense[3:].any())
 
         for layer_id in (0, 1):
             self.backend.forward(
@@ -636,7 +605,7 @@ class TestNPU310PAttention(CustomTestCase):
                 attention, torch.tensor([0]), torch.tensor([1]), object()
             )
 
-        self.assertIs(result, expected)
+        self.assertEqual(result, expected)
         fused_prepare.assert_called_once_with(
             qkv,
             rotary_emb.position_sin,
