@@ -31,7 +31,10 @@ logger = logging.getLogger(__name__)
 
 
 def handle_hardware_runtime_validation(server_args: Any):
-    # Setting SGLANG_USE_MLX opts into MLX independently of --device and must fail
+    # `server_args` is accepted, not read: every resolution-hook step takes
+    # it, uniformly, so `run_hook` never has to special-case an arity. The
+    # check below is intentionally independent of `server_args.device`:
+    # setting SGLANG_USE_MLX opts into the MLX backend and must fail
     # immediately if the environment cannot honor that request. With the
     # flag unset, use_mlx() remains lazy and does not import MLX.
     use_mlx()
@@ -164,10 +167,13 @@ def handle_nccl_pre_warm(server_args: Any):
 
 
 def handle_platform_defaults(server_args: Any):
-    """Declare defaults from the platform plugin interface.
+    """An out-of-tree platform's defaults, declared like every rule beside it.
 
-    The platform assigns fields on a configuration stand-in so its choices
-    become resolution declarations without mutating the input record.
+    `Platform.apply_server_args_defaults` is a plugin interface: the platform is
+    handed a configuration and assigns the fields it wants defaulted. In-tree
+    platforms do not implement it -- the base is a no-op and nothing overrides
+    it -- so this captures nothing here and exists for the platforms that live
+    outside this tree.
 
     Ordering: it must precede `handle_gpu_memory_settings`, whose symm-mem
     prealloc default keys off `enable_symm_mem`.
@@ -181,8 +187,6 @@ def handle_platform_defaults(server_args: Any):
         f"platform:{current_platform.device_name}",
         current_platform.apply_server_args_defaults,
     )
-    # The earlier runtime check sees explicit selections; this also sees the
-    # 310P platform's default after it has replaced the generic NPU defaults.
     _reject_npu_310p_attention(resolving_view(server_args))
 
 
